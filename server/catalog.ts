@@ -345,9 +345,13 @@ function vehicleSchema(v: FeedVehicle) {
 // HTML rendering
 // ---------------------------------------------------------------------------
 
-const BASE_CSS = `
-@import url('https://fonts.googleapis.com/css2?family=Bitter:ital,wght@0,400..800;1,400..800&family=Manrope:wght@400;500;600;700;800&display=swap');
+// Fonte carregada por <link> não bloqueante no layout(): o @import dentro do
+// <style> segurava a primeira pintura até o CSS do Google chegar — e quase todo
+// o tráfego pago abre no navegador interno do Instagram/Facebook, em 4G.
+const FONTS_URL =
+  'https://fonts.googleapis.com/css2?family=Bitter:wght@700;800&family=Manrope:wght@400;600;700;800&display=swap';
 
+const BASE_CSS = `
 *{box-sizing:border-box}
 body{margin:0;background:#FDF8F1;color:#3B2016;font-family:'Manrope',system-ui,sans-serif;line-height:1.5}
 a{color:#7A2E1E;text-decoration:none}a:hover{text-decoration:underline}
@@ -396,6 +400,30 @@ ul.opts{columns:2;gap:24px;padding-left:18px;color:#3B2016}@media(max-width:600p
 footer{background:#3B2016;color:#F6DCC8;border-top:1px solid #2E1810;margin-top:40px;padding:32px 20px;font-size:13px}
 footer a{color:#FDF3E7;font-weight:700}
 nav.bc{font-size:13px;margin:12px 0 0;color:#7D6250}
+nav.nav{white-space:nowrap}
+/* Página de veículo: foto primeiro (é o que a pessoa clicou no anúncio). */
+.hero{position:relative;margin:14px -20px 0}
+.hero-strip{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;gap:8px;padding:0 20px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.hero-strip::-webkit-scrollbar{display:none}
+.hero-strip img{flex:0 0 100%;width:100%;height:auto;aspect-ratio:4/3;object-fit:cover;border-radius:16px;background:#F4E6D7;scroll-snap-align:center}
+.hero-count{position:absolute;right:30px;bottom:10px;background:rgba(59,32,22,.82);color:#FDF3E7;font-size:12px;font-weight:700;padding:5px 10px;border-radius:999px;pointer-events:none}
+@media(min-width:760px){.hero{margin:14px 0 0}.hero-strip{padding:0}.hero-strip img{flex-basis:calc(50% - 4px)}}
+.veic h1{margin-top:14px}
+.ctas{display:flex;flex-direction:column;gap:10px;margin:16px 0 4px;max-width:460px}
+.ctas a{display:flex;align-items:center;justify-content:center;gap:8px;text-align:center;font-weight:800;border-radius:14px;padding:16px 20px;font-size:16px}
+.ctas a:hover{text-decoration:none}
+.ctas .wa{background:#25D366;color:#fff;box-shadow:0 8px 22px rgba(37,211,102,.28)}
+.ctas .wa:hover{background:#1eb855}
+.ctas .sec{background:transparent;color:#7A2E1E;border:2px solid #7A2E1E;font-size:14px;padding:12px 18px}
+.trust{font-size:13px;color:#7D6250;margin:6px 0 0}
+.sticky-wa{position:fixed;left:0;right:0;bottom:0;z-index:50;display:flex;align-items:center;gap:12px;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:#FFFFFF;border-top:1px solid #EEDFCF;box-shadow:0 -6px 20px rgba(59,32,22,.12);transform:translateY(110%);transition:transform .2s ease}
+.sticky-wa.on{transform:none}
+.sticky-wa .sp{flex:1;min-width:0;line-height:1.2}
+.sticky-wa .sp b{display:block;color:#7A2E1E;font-size:17px}
+.sticky-wa .sp span{display:block;font-size:12px;color:#7D6250;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sticky-wa a{background:#25D366;color:#fff;font-weight:800;border-radius:12px;padding:13px 18px;font-size:15px;white-space:nowrap}
+.sticky-wa a:hover{text-decoration:none;background:#1eb855}
+body.tem-sticky footer{padding-bottom:96px}
 `;
 
 /**
@@ -539,6 +567,18 @@ if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname))
         interacoes.foto = (interacoes.foto || 0) + 1;
       }
     }, true);
+    // Deslizar o carrossel do topo também é ver foto (sem toque na imagem).
+    var strip = d.getElementById("hero-strip");
+    if (strip) {
+      strip.addEventListener("scroll", function(){
+        marcar();
+        var largura = strip.clientWidth || 1;
+        var idx = Math.round(strip.scrollLeft / largura);
+        var chave = "hero_" + idx;
+        if (!fotosVistas[chave]) { fotosVistas[chave] = 1; nFotos++; }
+        abriuGaleria = true;
+      }, {passive:true});
+    }
     d.addEventListener("visibilitychange", function(){
       if (d.visibilityState === "hidden") enviarVisao(); else ultimoTick = Date.now();
     });
@@ -757,6 +797,10 @@ function layout(opts: {
   robots?: string;
   /** Quando a página é de um veículo, dispara `contents_viewed` com ele. */
   veiculo?: { id: string; nome: string; preco: number; metaId?: string };
+  /** Primeira foto do veículo: baixada antes de tudo. */
+  preloadImage?: string;
+  /** Conteúdo fixo fora do .wrap (barra de WhatsApp no rodapé). */
+  afterWrap?: string;
 }): string {
   const head = [
     '<meta charset="utf-8">',
@@ -775,6 +819,12 @@ function layout(opts: {
     `<meta property="og:url" content="${escHtml(opts.canonical)}">`,
     opts.ogImage ? `<meta property="og:image" content="${escHtml(opts.ogImage)}">` : '',
     '<meta name="twitter:card" content="summary_large_image">',
+    '<link rel="preconnect" href="https://fonts.googleapis.com">',
+    '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
+    `<link rel="stylesheet" href="${FONTS_URL}" media="print" onload="this.media='all'">`,
+    opts.preloadImage
+      ? `<link rel="preload" as="image" href="${escHtml(opts.preloadImage)}" fetchpriority="high">`
+      : '',
     `<style>${BASE_CSS}</style>`,
     ...opts.jsonLdBlocks.map(
       (b) => `<script type="application/ld+json">${b}</script>`
@@ -788,7 +838,7 @@ ${head}
 ${metaPixelScript(opts.veiculo)}
 ${medicaoScript(opts.veiculo)}
 </head>
-<body>
+<body${opts.afterWrap ? ' class="tem-sticky"' : ''}>
 <header>
   <a href="/estoque"><img src="${DEALER.logo}" alt="${escHtml(DEALER.name)}"></a>
   <nav class="nav small">
@@ -800,6 +850,7 @@ ${medicaoScript(opts.veiculo)}
 <div class="wrap">
 ${opts.body}
 </div>
+${opts.afterWrap || ''}
 <footer>
   <strong>${escHtml(DEALER.name)}</strong> — ${escHtml(DEALER.street)}, ${escHtml(DEALER.city)}/${DEALER.region}, ${escHtml(DEALER.postalCode)}.<br>
   WhatsApp ${escHtml(DEALER.telephone)} • <a href="${DEALER.mainSite}">${DEALER.mainSite.replace('https://', '')}</a>
@@ -972,10 +1023,24 @@ export function renderVehicle(v: FeedVehicle): string {
     .filter(Boolean)
     .join('\n');
 
-  const gallery = v.images
-    .slice(0, 12)
-    .map((src) => `<img src="${escHtml(src)}" alt="${escHtml(v.title)}" loading="lazy">`)
-    .join('\n');
+  // A pessoa chega aqui tocando na FOTO do carro no anúncio de catálogo. Antes
+  // a primeira tela era só texto e as fotos ficavam abaixo da dobra: 74% saía
+  // em menos de 5s e 97% não via nenhuma foto. Agora a foto abre a página, em
+  // carrossel de deslizar (igual ao Instagram), e a 1ª é baixada com prioridade.
+  const fotos = v.images.slice(0, 15);
+  const hero = fotos.length
+    ? `<div class="hero">
+    <div class="hero-strip" id="hero-strip">${fotos
+      .map(
+        (src, i) =>
+          `<img src="${escHtml(src)}" alt="${escHtml(v.title)}${i ? ` — foto ${i + 1}` : ''}" width="1200" height="900" ${
+            i === 0 ? 'fetchpriority="high" decoding="async"' : 'loading="lazy" decoding="async"'
+          }>`,
+      )
+      .join('')}</div>
+    ${fotos.length > 1 ? `<span class="hero-count">📷 ${fotos.length} fotos · deslize</span>` : ''}
+  </div>`
+    : '';
 
   const opts = v.options.length
     ? `<h2>Opcionais</h2><ul class="opts">${v.options
@@ -983,15 +1048,24 @@ export function renderVehicle(v: FeedVehicle): string {
         .join('')}</ul>`
     : '';
 
+  // Mensagem que puxa resposta (pergunta) e já diz ao vendedor qual carro é.
+  const textoWhats = `Olá! Vi o anúncio do ${v.title} por ${v.priceFormatted}. Ainda está disponível? (${canonical})`;
+  const hrefWhats = `https://wa.me/${DEALER.whatsapp}?text=${encodeURIComponent(textoWhats)}`;
+  const dataVeiculo = `data-vid="${escHtml(v.metaContentId || v.id)}" data-vname="${escHtml(v.title)}" data-vprice="${v.price || 0}"`;
+
   const body = `
+  <div class="veic">
   <nav class="bc"><a href="/estoque">Estoque</a> › <span class="muted">${escHtml(v.title)}</span></nav>
+  ${hero}
   <h1>${escHtml(v.title)}</h1>
   <div class="price" style="font-size:26px">${escHtml(v.priceFormatted)}</div>
   <div class="specs">${specs}</div>
-  <a class="cta" href="${SITE_URL}/?id=${encodeURIComponent(v.id)}" data-vid="${escHtml(v.metaContentId || v.id)}" data-vname="${escHtml(v.title)}" data-vprice="${v.price || 0}">Tenho interesse — receber proposta</a>
-  &nbsp;
-  <a class="cta alt" href="https://wa.me/${DEALER.whatsapp}?text=${encodeURIComponent('Olá! Tenho interesse no ' + v.title + ' (' + canonical + ')')}" data-vid="${escHtml(v.metaContentId || v.id)}" data-vname="${escHtml(v.title)}" data-vprice="${v.price || 0}">WhatsApp</a>
-  ${gallery ? `<h2>Fotos</h2><div class="gallery">${gallery}</div>` : ''}
+  <div class="ctas" id="ctas-principais">
+    <a class="wa" href="${hrefWhats}" ${dataVeiculo}>Chamar no WhatsApp</a>
+    <a class="sec" href="${SITE_URL}/?id=${encodeURIComponent(v.id)}" ${dataVeiculo}>Simular financiamento / avaliar meu usado</a>
+  </div>
+  <p class="trust">Resposta rápida em horário comercial · Aceitamos seu usado na troca · ${escHtml(DEALER.city)}/${DEALER.region}</p>
+  </div>
   <h2>Sobre este veículo</h2>
   <p>${escHtml(v.title)} à venda na <strong>${escHtml(DEALER.name)}</strong>, em ${escHtml(DEALER.city)}/${DEALER.region}. Veículo seminovo${v.km ? ` com ${escHtml(v.km)}` : ''}${v.fuel ? `, motor ${escHtml(v.fuel)}` : ''}${v.transmission ? `, câmbio ${escHtml(v.transmission)}` : ''}. Aceitamos seu usado na troca e oferecemos financiamento.</p>
   ${opts}`;
@@ -1003,7 +1077,15 @@ export function renderVehicle(v: FeedVehicle): string {
     ogImage: v.images[0] || DEALER.logo,
     jsonLdBlocks: [jsonLd(vehicleSchema(v)), jsonLd(breadcrumb)],
     veiculo: { id: v.id, nome: v.title, preco: v.price, metaId: v.metaContentId },
+    preloadImage: fotos[0],
     body,
+    // Barra fixa com o WhatsApp: aparece quando os botões principais saem da
+    // tela, para o botão estar sempre a um toque de quem rola as fotos/opcionais.
+    afterWrap: `<div class="sticky-wa" id="sticky-wa">
+  <div class="sp"><b>${escHtml(v.priceFormatted)}</b><span>${escHtml(v.title)}</span></div>
+  <a href="${hrefWhats}" ${dataVeiculo}>WhatsApp</a>
+</div>
+<script>(function(){var b=document.getElementById("sticky-wa"),c=document.getElementById("ctas-principais");if(!b||!c)return;if(!("IntersectionObserver" in window)){b.classList.add("on");return;}new IntersectionObserver(function(e){b.classList.toggle("on",!e[0].isIntersecting&&e[0].boundingClientRect.top<0);}).observe(c);})();</script>`,
   });
 }
 
