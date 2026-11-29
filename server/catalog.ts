@@ -767,14 +767,35 @@ fbq('track', 'PageView');
     // sendBeacon sobrevive à navegação (WhatsApp sai do site); o servidor
     // reenvia pela Conversions API com o mesmo event_id, deduplicando os dois.
     try{
+      // No navegador interno do Instagram/Facebook o cookie _fbc muitas vezes não
+      // existe ou não foi gravado a tempo, e o servidor ficava sem fbc (a Meta
+      // aponta baixa cobertura). Mandamos o que o cliente sabe: o fbclid da URL
+      // (guardado na sessão para valer também nas páginas seguintes), o _fbc e o _fbp.
+      var attr = {};
+      try{
+        var fbclid = new URLSearchParams(w.location.search).get("fbclid");
+        var guardado = null;
+        try{ guardado = JSON.parse(sessionStorage.getItem("manos_fbclid_v1")||"null"); }catch(e){}
+        if(fbclid && (!guardado || guardado.id !== fbclid)){
+          guardado = {id:fbclid, ts:Date.now()};
+          try{ sessionStorage.setItem("manos_fbclid_v1", JSON.stringify(guardado)); }catch(e){}
+        }
+        var fbcCookie = lerCookie("_fbc");
+        if(fbcCookie) attr.fbc = fbcCookie;
+        else if(guardado) attr.fbc = "fb.1."+guardado.ts+"."+guardado.id;
+        if(guardado) attr.fbclid = guardado.id;
+        var fbpCookie = lerCookie("_fbp");
+        if(fbpCookie) attr.fbp = fbpCookie;
+      }catch(e){}
       var corpo = JSON.stringify({evento:"catalogo_addtocart",event_id:eid,
         vehicle_id:vid,vehicle_name:nome,value:preco,
+        atribuicao:attr,
         source_url:w.location.origin+w.location.pathname});
       if(navigator.sendBeacon){
         navigator.sendBeacon("/api/ads/conversao", new Blob([corpo],{type:"application/json"}));
         if(ehWhatsApp){
           var corpoContato = JSON.stringify({evento:"catalogo_contato",event_id:eidContato,
-            vehicle_id:vid,vehicle_name:nome,
+            vehicle_id:vid,vehicle_name:nome,atribuicao:attr,
             source_url:w.location.origin+w.location.pathname});
           navigator.sendBeacon("/api/ads/conversao", new Blob([corpoContato],{type:"application/json"}));
         }

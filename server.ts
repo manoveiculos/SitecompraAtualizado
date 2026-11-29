@@ -186,8 +186,10 @@ function cookiesMeta(
   req: express.Request,
   atribuicao: Record<string, string | undefined>,
 ): { fbp?: string; fbc?: string; externalId?: string } {
-  const fbp = lerCookie(req, "_fbp");
-  let fbc = lerCookie(req, "_fbc");
+  // Cookie do request primeiro; depois o que o cliente mandou no corpo (o
+  // navegador interno do Instagram/Facebook nem sempre envia o cookie no beacon).
+  const fbp = lerCookie(req, "_fbp") || atribuicao.fbp;
+  let fbc = lerCookie(req, "_fbc") || atribuicao.fbc;
   if (!fbc && atribuicao.fbclid) {
     fbc = `fb.1.${Date.now()}.${atribuicao.fbclid}`;
   }
