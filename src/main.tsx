@@ -9,6 +9,7 @@ import RepasseAdminPage from './components/repasse/RepasseAdminPage.tsx';
 import RepassePublicoPage from './components/repasse/RepassePublicoPage.tsx';
 import ErrorBoundary from './components/ErrorBoundary.tsx';
 import { initAttribution } from './lib/attribution.ts';
+import { instalarRefWhatsApp } from './lib/refWhatsApp.ts';
 import './index.css';
 
 import FinanciamentoPage from './components/financiamento/FinanciamentoPage.tsx';
@@ -40,6 +41,8 @@ import { setupInstantLinkInterceptor, navigate } from './lib/router.ts';
 // captura de lead — inclusive as parciais — sair com a origem do anúncio junto.
 initAttribution();
 setupInstantLinkInterceptor();
+// Todo link/janela de WhatsApp ganha "(ref XXXXX)" para a conversa casar com o anúncio no CRM.
+instalarRefWhatsApp();
 
 function Router() {
   const [currentPath, setCurrentPath] = useState(

@@ -73,6 +73,52 @@ export interface EventoJornadaVisitante {
   abriu_galeria?: boolean | null;
   scroll_max?: number | null;
   interacoes?: Record<string, number> | null;
+  /** Código curto "ref XXXXX" posto na mensagem do WhatsApp (só em whatsapp_click). */
+  codigo_ref?: string | null;
+}
+
+/**
+ * Alfabeto do código "ref" do WhatsApp: sem 0/O, 1/I/L, 2/Z, 5/S, 6/G, 8/B.
+ * O mesmo alfabeto está no gatilho do banco (supabase/trafego_codigos.sql) e
+ * no script das páginas SSR (server/catalog.ts).
+ */
+export const ALFABETO_REF = 'ACDEFHJKMNPRTUVWXY3479';
+export const TAMANHO_REF = 5;
+
+export function codigoRefValido(v: unknown): v is string {
+  return typeof v === 'string' && v.length === TAMANHO_REF && [...v].every((c) => ALFABETO_REF.includes(c));
+}
+
+// Funil do WhatsApp (GET /api/trafego/resumo -> funil): cliques com código "ref"
+// -> conversas -> leads -> visitas -> vendas, por campanha/anúncio/carro.
+export interface LinhaFunil {
+  origem_macro: string | null;
+  campanha_id: string | null;
+  anuncio_id: string | null;
+  veiculo_nome: string | null;
+  cliques: number;
+  conversas: number;
+  leads: number;
+  visitas: number;
+  vendas: number;
+  sem_lead_24h: number;
+}
+
+export interface FunilWhatsApp {
+  dias: number;
+  totais: Omit<LinhaFunil, 'origem_macro' | 'campanha_id' | 'anuncio_id' | 'veiculo_nome'>;
+  por_origem: Record<string, Omit<LinhaFunil, 'origem_macro' | 'campanha_id' | 'anuncio_id' | 'veiculo_nome'>>;
+  linhas: LinhaFunil[];
+  /** Cliques com mais de 24h sem lead no CRM (sem telefone: só anúncio, carro e quando). */
+  nao_casados: Array<{
+    codigo: string;
+    criado_em: string;
+    origem_macro: string | null;
+    campanha_id: string | null;
+    anuncio_id: string | null;
+    veiculo_nome: string | null;
+    conversa_chegou: boolean;
+  }>;
 }
 
 export interface VisitanteIdentificado {

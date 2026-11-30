@@ -33,11 +33,24 @@ import {
   gravarResumoNoLead,
   montarResumo,
   normalizarTelefone,
+  rest,
 } from './trafegoCrm';
+import {
+  codigosPendentes,
+  completarVeiculoDoCodigo,
+  espelharCodigo,
+  linhaParaEvento,
+  novoRegistroCodigo,
+  vincularCodigo,
+  type CodigoRef,
+} from './trafegoVinculo';
 import {
   ACOES_VALIDAS,
   alvoDemografiaMeta,
+  codigoRefValido,
   faixaEtariaDeIdade,
+  type FunilWhatsApp,
+  type LinhaFunil,
   type EventoJornadaVisitante,
   type OrigemTrafegoMacro,
   type TipoAcaoVisitante,
@@ -64,6 +77,8 @@ interface TrafegoStoreData {
   eventos: EventoJornadaVisitante[];
   verba: VerbaCanaisConfig;
   visitantes: Record<string, VisitanteIdentificado>;
+  /** Códigos "ref" dos cliques de WhatsApp (14 dias). Espelho durável: trafego_codigos. */
+  codigos: Record<string, CodigoRef>;
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -83,7 +98,8 @@ const DEFAULT_VERBA: VerbaCanaisConfig = {
   vendas_facebook_ads: 0,
   vendas_openai_ads: 0,
   vendas_organico: 0,
-  updated_at: new Date().toISOString(),
+  // Data zero: a verba salva no Supabase sempre vence o padrão depois de um deploy.
+  updated_at: '1970-01-01T00:00:00.000Z',
 };
 
 // ---------------------------------------------------------------------------
@@ -104,12 +120,21 @@ function carregarDoDisco(): TrafegoStoreData {
         eventos: Array.isArray(parsed.eventos) ? parsed.eventos : [],
         verba: { ...DEFAULT_VERBA, ...(parsed.verba || {}) },
         visitantes: parsed.visitantes && typeof parsed.visitantes === 'object' ? parsed.visitantes : {},
+        codigos: parsed.codigos && typeof parsed.codigos === 'object' ? parsed.codigos : {},
       };
     }
   } catch (err) {
     console.warn('[trafego] falha ao ler store:', err);
   }
-  return { eventos: [], verba: { ...DEFAULT_VERBA }, visitantes: {} };
+  return { eventos: [], verba: { ...DEFAULT_VERBA }, visitantes: {}, codigos: {} };
+}
+
+/** Remove do arquivo os códigos vencidos (o Supabase guarda o histórico). */
+function podarCodigos(s: TrafegoStoreData): void {
+  const agora = Date.now();
+  for (const [k, c] of Object.entries(s.codigos)) {
+    if (new Date(c.expira_em).getTime() < agora) delete s.codigos[k];
+  }
 }
 
 function store(): TrafegoStoreData {
@@ -123,6 +148,7 @@ function store(): TrafegoStoreData {
 function gravarNoDisco(): void {
   try {
     if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
+    podarCodigos(store());
     writeFileSync(TRAFEGO_FILE, JSON.stringify(store()), 'utf8');
   } catch (err) {
     console.warn('[trafego] falha ao gravar store:', err);
@@ -637,10 +663,152 @@ async function processarEvento(req: Request): Promise<void> {
     interacoes,
   };
 
-  registrarEventoTrafegoInterno(registro);
+  if (acao === 'whatsapp_click') {
+    processarCliqueWhatsApp(req, body, registro);
+  } else {
+    registrarEventoTrafegoInterno(registro);
+  }
 
   if (ACOES_QUE_DISPARAM_SYNC.includes(acao) && store().visitantes[visitorId]?.telefone) {
     agendarSyncCrm(visitorId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clique de WhatsApp: código "ref" + deduplicação
+// ---------------------------------------------------------------------------
+
+const JANELA_DEDUP_WHATSAPP_MS = 5000;
+
+function cookieDaRequisicao(req: Request, nome: string): string | null {
+  const m = String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${nome}=([^;]*)`));
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+/** Nome/preço do carro: do próprio evento, da URL ou da última visão do mesmo carro. */
+function completarVeiculo(r: EventoJornadaVisitante): void {
+  if (!r.veiculo_id || !r.veiculo_nome) {
+    const doPath = veiculoDoPath(r.pagina);
+    if (doPath) {
+      r.veiculo_id = r.veiculo_id || doPath.id;
+      if (!r.veiculo_nome && !store().eventos.some((e) => e.veiculo_id === r.veiculo_id && e.veiculo_nome)) {
+        r.veiculo_nome = doPath.nome;
+      }
+    }
+  }
+  if (r.veiculo_id && (!r.veiculo_nome || !r.valor_veiculo)) {
+    // Nome e preço são do carro, não da pessoa: serve a última visão de qualquer visitante.
+    const visto = store().eventos.find(
+      (e) => e !== r && e.veiculo_id === r.veiculo_id && Boolean(e.veiculo_nome) && Boolean(e.valor_veiculo),
+    );
+    if (visto) {
+      r.veiculo_nome = r.veiculo_nome || visto.veiculo_nome;
+      r.valor_veiculo = r.valor_veiculo || visto.valor_veiculo;
+    }
+  }
+}
+
+/**
+ * Outro whatsapp_click do mesmo visitante nos últimos 5s que representa o
+ * MESMO clique. O site manda até 3 sinais por clique (script de medição, pixel,
+ * código ref): um só fica. Dois cliques com código, em carros diferentes, são
+ * dois contatos de verdade.
+ */
+function cliqueWhatsAppRecente(r: EventoJornadaVisitante): EventoJornadaVisitante | null {
+  const limite = Date.now() - JANELA_DEDUP_WHATSAPP_MS;
+  for (const e of store().eventos) {
+    if (new Date(e.timestamp).getTime() < limite) break;
+    if (e.visitor_id !== r.visitor_id || e.acao !== 'whatsapp_click' || e.id === r.id) continue;
+    if (e.codigo_ref && r.codigo_ref) {
+      if (!e.veiculo_id || !r.veiculo_id || e.veiculo_id === r.veiculo_id) return e;
+      continue;
+    }
+    return e;
+  }
+  return null;
+}
+
+function processarCliqueWhatsApp(req: Request, body: Record<string, any>, r: EventoJornadaVisitante): void {
+  const bruto = typeof body.codigo_ref === 'string' ? body.codigo_ref.trim().toUpperCase() : '';
+  const codigo = codigoRefValido(bruto) ? bruto : null;
+  r.codigo_ref = codigo;
+  completarVeiculo(r);
+
+  let evento: EventoJornadaVisitante;
+  const recente = cliqueWhatsAppRecente(r);
+  if (recente) {
+    // Funde no clique que já existe, sem criar outro.
+    let mudou = false;
+    if (codigo && !recente.codigo_ref) {
+      recente.codigo_ref = codigo;
+      recente.detalhe = r.detalhe || recente.detalhe;
+      mudou = true;
+    }
+    for (const k of ['veiculo_id', 'veiculo_nome', 'valor_veiculo'] as const) {
+      if (!recente[k] && r[k]) {
+        (recente as any)[k] = r[k];
+        mudou = true;
+      }
+    }
+    if (mudou) {
+      completarVeiculo(recente);
+      recente.atualizado_em = new Date().toISOString();
+      sujosParaEspelho.add(recente.id);
+      agendarFlush();
+      // O código já gravado ganha o carro que só veio neste segundo sinal.
+      const registrado = recente.codigo_ref ? store().codigos[recente.codigo_ref] : null;
+      if (registrado && !registrado.veiculo_id && recente.veiculo_id) {
+        registrado.veiculo_id = recente.veiculo_id;
+        registrado.veiculo_nome = recente.veiculo_nome;
+        registrado.valor_veiculo = recente.valor_veiculo;
+        void completarVeiculoDoCodigo(registrado);
+      }
+    }
+    evento = recente;
+  } else {
+    evento = registrarEventoTrafegoInterno(r);
+  }
+
+  // O código vai para a mensagem de qualquer jeito: guarda mesmo quando o evento foi fundido.
+  if (codigo && !store().codigos[codigo]) {
+    const fonte = r;
+    const c = novoRegistroCodigo({
+      codigo,
+      visitor_id: fonte.visitor_id,
+      session_id: fonte.session_id,
+      evento_id: evento.id,
+      origem_macro: fonte.origem_macro,
+      sub_origem: fonte.sub_origem,
+      campanha_id: fonte.campanha_id ?? null,
+      conjunto_id: fonte.conjunto_id ?? null,
+      anuncio_id: fonte.anuncio_id ?? null,
+      utm: {
+        utm_source: fonte.utm_source,
+        utm_medium: fonte.utm_medium,
+        utm_campaign: fonte.utm_campaign,
+        utm_content: fonte.utm_content,
+        utm_term: fonte.utm_term,
+        utm_id: fonte.utm_id ?? null,
+        gclid: fonte.gclid,
+        oppref: fonte.oppref,
+      },
+      fbclid: fonte.fbclid,
+      fbc: texto(body.fbc, 300) || cookieDaRequisicao(req, '_fbc'),
+      fbp: texto(body.fbp, 120) || cookieDaRequisicao(req, '_fbp'),
+      veiculo_id: evento.veiculo_id,
+      veiculo_nome: evento.veiculo_nome,
+      valor_veiculo: evento.valor_veiculo,
+      pagina: fonte.pagina,
+      numero_destino: texto(String(body.numero_destino ?? '').replace(/\D/g, ''), 20),
+    });
+    store().codigos[codigo] = c;
+    agendarFlush();
+    void espelharCodigo(c);
   }
 }
 
@@ -708,7 +876,8 @@ export function mountTrafegoRoutes(app: Express): void {
 
     try {
       const s = store();
-      const todosEventos = mesclarEventosExistentes(s.eventos);
+      // Memória/arquivo somem a cada deploy na Hostinger: o histórico vem do espelho no Supabase.
+      const todosEventos = mesclarEventosExistentes(await eventosComHistorico(s.eventos));
 
       // Também busca os leads qualificados do banco (`lead_scores`) para enriquecer a visão
       const leadScores = await lerScores(500).catch(() => []);
@@ -773,6 +942,20 @@ export function mountTrafegoRoutes(app: Express): void {
         visitantes[id] = v;
         refrescarStatusCrm(id);
       }
+      // Os identificados antes do último deploy (e os casados pelo código ref) vêm do Supabase.
+      for (const v of await visitantesDoSupabase([...idsNoPainel].filter((id) => !visitantes[id]))) {
+        visitantes[v.visitor_id] = v;
+      }
+
+      const dias = Math.min(90, Math.max(1, Math.round(Number(req.query.dias) || 30)));
+      const funil = await funilWhatsApp(dias).catch((err) => {
+        console.warn('[trafego] funil WhatsApp:', err?.message || err);
+        return null;
+      });
+      if (funil) {
+        const ids = new Set(funil.linhas.map((l) => l.campanha_id).filter(Boolean) as string[]);
+        Object.assign(campanhas, contextoMeta([...ids].map((id) => ({ id, demografia: false }))));
+      }
 
       return res.set('Cache-Control', 'no-store').json({
         ok: true,
@@ -780,6 +963,7 @@ export function mountTrafegoRoutes(app: Express): void {
         eventos,
         visitantes,
         campanhas,
+        funil,
         integracoes: { crm: crmAtivo(), meta_ads: metaAdsConfigurado() },
       });
     } catch (err) {
@@ -811,10 +995,271 @@ export function mountTrafegoRoutes(app: Express): void {
         updated_at: new Date().toISOString(),
       };
       gravarNoDisco();
+      void salvarVerbaRemota(s.verba);
       return res.json({ ok: true, verba: s.verba });
     } catch (err) {
       console.error('[trafego] erro em POST /api/trafego/verba:', err);
       return res.status(500).json({ ok: false, error: 'Erro ao salvar verba.' });
     }
   });
+
+  // 5. Casa um código "ref" com o lead do CRM. Uso interno (n8n, teste manual):
+  //    header x-internal-secret = INTERNAL_SYNC_SECRET; corpo {codigo, lead_id?, telefone?}.
+  //    O vinculador automático abaixo faz o mesmo sozinho a cada 2 min.
+  app.post('/api/trafego/vincular', async (req: Request, res: Response) => {
+    const segredo = process.env.INTERNAL_SYNC_SECRET || '';
+    if (!segredo) return res.status(503).json({ ok: false, error: 'INTERNAL_SYNC_SECRET não configurado' });
+    if (String(req.headers['x-internal-secret'] || '') !== segredo) return res.status(401).json({ ok: false });
+
+    const b = req.body ?? {};
+    const r = await vincularCodigo(String(b.codigo || ''), { lead_id: texto(b.lead_id, 40), telefone: texto(b.telefone, 30) }, nomeCampanha);
+    if (r.ok === false) {
+      const m = r.motivo;
+      const status = m === 'codigo_invalido' ? 400 : m === 'erro' ? 500 : m === 'crm_desligado' ? 503 : 404;
+      return res.status(status).json({ ok: false, motivo: m });
+    }
+    aplicarVinculoNaMemoria(r.codigo.visitor_id, r.lead);
+    return res.json({
+      ok: true,
+      lead_id: r.lead.id,
+      ja_vinculado: r.jaVinculado,
+      veiculo: r.codigo.veiculo_nome,
+      campanha_id: r.codigo.campanha_id,
+    });
+  });
+
+  void carregarVerbaRemota();
+  iniciarVinculador();
+}
+
+// ---------------------------------------------------------------------------
+// Persistência no Supabase (sobrevive aos deploys)
+// ---------------------------------------------------------------------------
+
+function nomeCampanha(id: string): string | null {
+  return contextoMeta([{ id, demografia: false }])[id]?.nome ?? null;
+}
+
+let cacheHistorico: { ts: number; eventos: EventoJornadaVisitante[] } | null = null;
+
+/** Memória (mais fresca) + últimos 3.000 eventos do espelho trafego_eventos. */
+async function eventosComHistorico(memoria: EventoJornadaVisitante[]): Promise<EventoJornadaVisitante[]> {
+  if (!crmAtivo()) return memoria;
+  try {
+    if (!cacheHistorico || Date.now() - cacheHistorico.ts > 60_000) {
+      const linhas = (await rest('trafego_eventos?select=*&order=created_at.desc&limit=3000')) as Array<
+        Record<string, any>
+      > | null;
+      cacheHistorico = { ts: Date.now(), eventos: (linhas || []).map(linhaParaEvento) };
+    }
+    const ids = new Set(memoria.map((e) => e.id));
+    return [...memoria, ...cacheHistorico.eventos.filter((e) => !ids.has(e.id))];
+  } catch (err) {
+    console.warn('[trafego] histórico do Supabase indisponível:', (err as Error).message);
+    return memoria;
+  }
+}
+
+async function visitantesDoSupabase(ids: string[]): Promise<VisitanteIdentificado[]> {
+  if (!crmAtivo() || ids.length === 0) return [];
+  const out: VisitanteIdentificado[] = [];
+  try {
+    for (let i = 0; i < ids.length; i += 100) {
+      const lista = ids
+        .slice(i, i + 100)
+        .map((id) => `"${id.replace(/["\\]/g, '')}"`)
+        .join(',');
+      const linhas = (await rest(
+        `trafego_visitantes?select=visitor_id,nome,telefone,idade,faixa_etaria,identificado_em,crm_lead_id,crm_status,crm_sincronizado_em&visitor_id=in.(${encodeURIComponent(lista)})`,
+      )) as VisitanteIdentificado[] | null;
+      out.push(...(linhas || []));
+    }
+  } catch (err) {
+    console.warn('[trafego] visitantes do Supabase:', (err as Error).message);
+  }
+  return out;
+}
+
+async function carregarVerbaRemota(): Promise<void> {
+  if (!crmAtivo()) return;
+  try {
+    const linhas = (await rest('trafego_config?select=valor&chave=eq.verba&limit=1')) as Array<{
+      valor: Partial<VerbaCanaisConfig>;
+    }> | null;
+    const remota = linhas?.[0]?.valor;
+    const s = store();
+    if (remota && (!s.verba.updated_at || String(remota.updated_at || '') > s.verba.updated_at)) {
+      s.verba = { ...DEFAULT_VERBA, ...remota };
+      gravarNoDisco();
+    }
+  } catch (err) {
+    console.warn('[trafego] verba do Supabase:', (err as Error).message);
+  }
+}
+
+async function salvarVerbaRemota(verba: VerbaCanaisConfig): Promise<void> {
+  if (!crmAtivo()) return;
+  try {
+    await rest('trafego_config?on_conflict=chave', {
+      method: 'POST',
+      body: { chave: 'verba', valor: verba, atualizado_em: new Date().toISOString() },
+      prefer: 'resolution=merge-duplicates,return=minimal',
+    });
+  } catch (err) {
+    console.warn('[trafego] salvar verba no Supabase:', (err as Error).message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vinculador automático: código com telefone (a mensagem chegou) -> lead
+// ---------------------------------------------------------------------------
+
+function aplicarVinculoNaMemoria(visitorId: string, lead: { id: string; nome: string | null; status: string | null; telefone: string }): void {
+  const s = store();
+  const atual = s.visitantes[visitorId];
+  s.visitantes[visitorId] = {
+    visitor_id: visitorId,
+    nome: atual?.nome || lead.nome,
+    telefone: atual?.telefone || lead.telefone || null,
+    idade: atual?.idade ?? null,
+    faixa_etaria: atual?.faixa_etaria ?? null,
+    identificado_em: atual?.identificado_em || new Date().toISOString(),
+    crm_lead_id: lead.id,
+    crm_status: lead.status,
+    crm_sincronizado_em: new Date().toISOString(),
+  };
+  agendarFlush();
+}
+
+let vinculadorRodando = false;
+
+async function rodarVinculador(): Promise<void> {
+  if (vinculadorRodando || !crmAtivo()) return;
+  vinculadorRodando = true;
+  try {
+    for (const codigo of await codigosPendentes()) {
+      const r = await vincularCodigo(codigo, {}, nomeCampanha);
+      if (r.ok) {
+        aplicarVinculoNaMemoria(r.codigo.visitor_id, r.lead);
+        console.log(`[trafego] ref ${codigo} casado com o lead ${r.lead.id}`);
+      }
+    }
+  } catch (err) {
+    console.warn('[trafego] vinculador:', (err as Error).message);
+  } finally {
+    vinculadorRodando = false;
+  }
+}
+
+function iniciarVinculador(): void {
+  if (!crmAtivo()) return;
+  const t = setInterval(() => void rodarVinculador(), 120_000);
+  t.unref?.();
+  setTimeout(() => void rodarVinculador(), 15_000).unref?.();
+}
+
+// ---------------------------------------------------------------------------
+// Funil por campanha/anúncio/carro: cliques -> conversas -> leads -> visitas -> vendas
+// ---------------------------------------------------------------------------
+
+/** Mesma régua da fila Meta CAPI do CRM (fn_meta_capi_evento_da_etapa). */
+function etapaDoStatus(status: string | null): 'venda' | 'visita' | null {
+  const s = String(status || '').trim().toLowerCase();
+  if (['vendido', 'closed', 'venda', 'ganho', 'venda_realizada', 'venda realizada'].includes(s)) return 'venda';
+  if (
+    (['scheduled', 'visited', 'agendado', 'agendamento'].includes(s) || s.includes('visita')) &&
+    !s.includes('cancel') &&
+    !s.includes('nao_compareceu') &&
+    !s.includes('não compareceu')
+  ) {
+    return 'visita';
+  }
+  return null;
+}
+
+let cacheFunil: { ts: number; dias: number; valor: FunilWhatsApp } | null = null;
+
+async function funilWhatsApp(dias: number): Promise<FunilWhatsApp | null> {
+  if (!crmAtivo()) return null;
+  if (cacheFunil && cacheFunil.dias === dias && Date.now() - cacheFunil.ts < 60_000) return cacheFunil.valor;
+
+  const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
+  const codigos = ((await rest(
+    `trafego_codigos?select=codigo,criado_em,origem_macro,campanha_id,anuncio_id,veiculo_nome,telefone,lead_id` +
+      `&criado_em=gte.${desde}&order=criado_em.desc&limit=5000`,
+  )) || []) as Array<{
+    codigo: string;
+    criado_em: string;
+    origem_macro: string | null;
+    campanha_id: string | null;
+    anuncio_id: string | null;
+    veiculo_nome: string | null;
+    telefone: string | null;
+    lead_id: string | null;
+  }>;
+
+  const leadIds = [...new Set(codigos.map((c) => c.lead_id).filter(Boolean) as string[])];
+  const statusPorLead = new Map<string, string | null>();
+  for (let i = 0; i < leadIds.length; i += 100) {
+    const linhas = (await rest(`leads_master?select=id,status&id=in.(${leadIds.slice(i, i + 100).join(',')})`)) as Array<{
+      id: string;
+      status: string | null;
+    }> | null;
+    for (const l of linhas || []) statusPorLead.set(l.id, l.status);
+  }
+
+  const zero = () => ({ cliques: 0, conversas: 0, leads: 0, visitas: 0, vendas: 0, sem_lead_24h: 0 });
+  const totais = zero();
+  const porOrigem: FunilWhatsApp['por_origem'] = {};
+  const porChave = new Map<string, LinhaFunil>();
+  const naoCasados: FunilWhatsApp['nao_casados'] = [];
+  const limite24h = Date.now() - 86_400_000;
+  const contatoPorLead = new Set<string>();
+
+  for (const c of codigos) {
+    const chave = `${c.origem_macro}|${c.campanha_id}|${c.anuncio_id}|${c.veiculo_nome}`;
+    let linha = porChave.get(chave);
+    if (!linha) {
+      linha = { origem_macro: c.origem_macro, campanha_id: c.campanha_id, anuncio_id: c.anuncio_id, veiculo_nome: c.veiculo_nome, ...zero() };
+      porChave.set(chave, linha);
+    }
+    const origem = (porOrigem[c.origem_macro || 'organico'] ||= zero());
+    const alvos = [linha, origem, totais];
+
+    // Um lead conta uma vez só, mesmo que tenha clicado em vários carros.
+    const leadNovo = c.lead_id && !contatoPorLead.has(c.lead_id);
+    if (c.lead_id) contatoPorLead.add(c.lead_id);
+    const etapa = leadNovo ? etapaDoStatus(statusPorLead.get(c.lead_id!) ?? null) : null;
+    const semLead = !c.lead_id && new Date(c.criado_em).getTime() < limite24h;
+
+    for (const a of alvos) {
+      a.cliques++;
+      if (c.telefone) a.conversas++;
+      if (leadNovo) a.leads++;
+      if (etapa === 'visita' || etapa === 'venda') a.visitas++;
+      if (etapa === 'venda') a.vendas++;
+      if (semLead) a.sem_lead_24h++;
+    }
+    if (semLead && naoCasados.length < 100) {
+      naoCasados.push({
+        codigo: c.codigo,
+        criado_em: c.criado_em,
+        origem_macro: c.origem_macro,
+        campanha_id: c.campanha_id,
+        anuncio_id: c.anuncio_id,
+        veiculo_nome: c.veiculo_nome,
+        conversa_chegou: Boolean(c.telefone),
+      });
+    }
+  }
+
+  const valor: FunilWhatsApp = {
+    dias,
+    totais,
+    por_origem: porOrigem,
+    linhas: [...porChave.values()].sort((a, b) => b.cliques - a.cliques),
+    nao_casados: naoCasados,
+  };
+  cacheFunil = { ts: Date.now(), dias, valor };
+  return valor;
 }

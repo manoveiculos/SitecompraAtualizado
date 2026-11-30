@@ -35,9 +35,11 @@ import {
 } from '../../services/ofertasService';
 
 import JornadaVisitantesSecao from './JornadaVisitantesSecao';
+import FunilWhatsAppSecao from './FunilWhatsAppSecao';
 import {
   formatarDuracao,
   type ContextoCampanhaMeta,
+  type FunilWhatsApp,
   type EventoJornadaVisitante,
   type OrigemTrafegoMacro,
   type TipoAcaoVisitante,
@@ -128,6 +130,7 @@ export default function TrafegoRoiPanel({ standalone = false }: { standalone?: b
   const [visitantes, setVisitantes] = useState<Record<string, VisitanteIdentificado>>({});
   const [campanhas, setCampanhas] = useState<Record<string, ContextoCampanhaMeta>>({});
   const [integracoes, setIntegracoes] = useState<{ crm: boolean; meta_ads: boolean } | null>(null);
+  const [funil, setFunil] = useState<FunilWhatsApp | null>(null);
   const [ultimaAtualizacao, setUltimaAtualizacao] = useState<Date | null>(null);
 
   // Estado editável de Verba & ROI
@@ -152,7 +155,7 @@ export default function TrafegoRoiPanel({ standalone = false }: { standalone?: b
     if (!adminKey) return;
     if (!silencioso) setCarregando(true);
     try {
-      const res = await fetch('/api/trafego/resumo', {
+      const res = await fetch(`/api/trafego/resumo?dias=${periodoDias || 90}`, {
         headers: { 'x-ofertas-admin-key': adminKey },
       });
       if (res.status === 401) {
@@ -165,6 +168,7 @@ export default function TrafegoRoiPanel({ standalone = false }: { standalone?: b
         if (json.visitantes) setVisitantes(json.visitantes);
         if (json.campanhas) setCampanhas(json.campanhas);
         if (json.integracoes) setIntegracoes(json.integracoes);
+        setFunil(json.funil ?? null);
         if (json.verba && !silencioso) setVerba(json.verba);
         setUltimaAtualizacao(new Date());
       }
@@ -183,7 +187,8 @@ export default function TrafegoRoiPanel({ standalone = false }: { standalone?: b
       if (document.visibilityState === 'visible') void carregarDados(true);
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [autenticado]);
+    // periodoDias: o funil do WhatsApp é calculado no servidor para o período escolhido.
+  }, [autenticado, periodoDias]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1018,7 +1023,18 @@ export default function TrafegoRoiPanel({ standalone = false }: { standalone?: b
         </div>
       )}
 
-      {/* 4. JORNADA INDIVIDUAL AO VIVO: o que cada visitante está fazendo dentro do site */}
+      {/* 4. DO CLIQUE À VENDA: conversas de WhatsApp com código "ref" casadas com o CRM */}
+      <FunilWhatsAppSecao
+        funil={funil}
+        campanhas={campanhas}
+        verbaPorOrigem={{
+          facebook_ads: verba.verba_facebook_ads,
+          google_ads: verba.verba_google_ads,
+          openai_ads: verba.verba_openai_ads,
+        }}
+      />
+
+      {/* 5. JORNADA INDIVIDUAL AO VIVO: o que cada visitante está fazendo dentro do site */}
       <JornadaVisitantesSecao
         eventos={eventosPeriodo}
         visitantes={visitantes}

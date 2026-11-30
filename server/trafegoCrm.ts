@@ -1,20 +1,17 @@
 // Ponte entre a telemetria do site e o Manos CRM (Supabase).
 //
-// Tudo aqui exige SUPABASE_SERVICE_ROLE_KEY: leads_manos_crm tem RLS e dado
-// pessoal. Sem a chave, `crmAtivo()` é false e o painel segue funcionando só
-// com os dados do site (visitante continua "anônimo" no card).
+// Tudo aqui exige SUPABASE_SERVICE_ROLE_KEY: os leads têm RLS e dado pessoal.
+// Sem a chave, `crmAtivo()` é false e o painel segue funcionando só com os
+// dados do site (visitante continua "anônimo" no card).
 //
-// Fluxo de deanonymization:
-//   1. O visitante informa nome+telefone (funil, financiamento, venda) e o
-//      front chama POST /api/trafego/identificar com o `visitor_id` (cookie).
-//   2. O n8n cria o lead em leads_manos_crm (assíncrono). Procuramos o lead pelo
-//      telefone; quando existe, gravamos `visitor_id` + `trafego_resumo` nele e
-//      uma nota legível no histórico do lead (interactions_manos_crm).
-//   3. O painel lê o status do funil direto do lead.
+// Os leads vivos ficam em leads_master (leads_manos_crm parou em 27/05/2026).
 //
-// Cliques de WhatsApp de visitante que NÃO se identificou continuam anônimos:
-// o wa.me não devolve o número. Para amarrar esses, o caminho é pôr um código
-// curto na mensagem pré-preenchida e casá-lo no CRM quando a conversa chegar.
+// Dois caminhos ligam o visitante ao lead:
+//   1. Formulário (quase não existe mais desde 18/11): o front chama
+//      POST /api/trafego/identificar com nome+telefone; o lead é achado pelo
+//      telefone e recebe o resumo da jornada em details.site_jornada.
+//   2. WhatsApp (o caminho principal): cada clique leva "(ref XXXXX)" na
+//      mensagem. Ver server/trafegoVinculo.ts.
 
 import {
   agruparCarrosVistos,
@@ -37,7 +34,7 @@ export function crmAtivo(): boolean {
   return Boolean(SERVICE_KEY);
 }
 
-async function rest(
+export async function rest(
   caminho: string,
   init: { method?: string; body?: unknown; prefer?: string } = {},
 ): Promise<any> {
@@ -69,10 +66,16 @@ export function normalizarTelefone(valor: unknown): string | null {
   return null;
 }
 
-/** O CRM guarda ora com 55, ora sem (ver formatos em leads_manos_crm). */
-function variantesTelefone(tel55: string): string[] {
-  const sem = tel55.replace(/^55/, '');
-  return Array.from(new Set([tel55, sem]));
+/** leads_master guarda o telefone ora com 55, ora sem, e às vezes sem o 9. */
+export function formasTelefone(valor: unknown): string[] {
+  const tel55 = normalizarTelefone(valor);
+  if (!tel55) return [];
+  const local = tel55.slice(2); // DDD + número
+  const formas = new Set<string>([local]);
+  if (local.length === 11 && local[2] === '9') formas.add(local.slice(0, 2) + local.slice(3));
+  if (local.length === 10) formas.add(local.slice(0, 2) + '9' + local.slice(2));
+  for (const f of [...formas]) formas.add(`55${f}`);
+  return [...formas];
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +121,7 @@ function linhaEvento(e: EventoJornadaVisitante) {
     abriu_galeria: Boolean(e.abriu_galeria),
     scroll_max: Math.round(Number(e.scroll_max) || 0),
     interacoes: e.interacoes ?? {},
+    codigo_ref: e.codigo_ref ?? null,
   };
 }
 
@@ -270,9 +274,11 @@ export interface LeadCrmEncontrado {
 export async function buscarLeadPorTelefone(tel55: string): Promise<LeadCrmEncontrado | null> {
   if (!crmAtivo()) return null;
   try {
-    const lista = variantesTelefone(tel55).join(',');
+    // leads_manos_crm parou em 27/05/2026: os leads vivos estão em leads_master.
+    const lista = formasTelefone(tel55).join(',');
+    if (!lista) return null;
     const linhas = (await rest(
-      `leads_manos_crm?select=id,name,status&phone=in.(${lista})&order=created_at.desc&limit=1`,
+      `leads_master?select=id,name,status&phone=in.(${lista})&order=created_at.desc&limit=1`,
     )) as Array<{ id: string; name: string | null; status: string | null }> | null;
     const l = linhas?.[0];
     return l ? { id: l.id, nome: l.name, status: l.status } : null;
@@ -286,8 +292,8 @@ const ultimaNota = new Map<string, number>();
 const INTERVALO_NOTA_MS = 30 * 60 * 1000;
 
 /**
- * Grava o resumo no lead (`visitor_id` + `trafego_resumo`) e, no máximo a cada
- * 30 min por lead, uma nota no histórico. Devolve o lead encontrado ou null.
+ * Grava o resumo no lead (leads_master.details.site_jornada) e, no máximo a
+ * cada 30 min por lead, uma nota no histórico.
  */
 export async function gravarResumoNoLead(
   lead: LeadCrmEncontrado,
@@ -296,9 +302,13 @@ export async function gravarResumoNoLead(
 ): Promise<boolean> {
   if (!crmAtivo()) return false;
   try {
-    await rest(`leads_manos_crm?id=eq.${encodeURIComponent(lead.id)}`, {
+    const atual = (await rest(
+      `leads_master?select=details&id=eq.${encodeURIComponent(lead.id)}&limit=1`,
+    )) as Array<{ details: Record<string, unknown> | null }> | null;
+    const details = atual?.[0]?.details || {};
+    await rest(`leads_master?id=eq.${encodeURIComponent(lead.id)}`, {
       method: 'PATCH',
-      body: { visitor_id: visitorId, trafego_resumo: resumo },
+      body: { details: { ...details, site_jornada: { visitor_id: visitorId, trafego_resumo: resumo } } },
       prefer: 'return=minimal',
     });
 
@@ -318,7 +328,7 @@ export async function gravarResumoNoLead(
     }
     return true;
   } catch (err) {
-    console.warn('[trafego-crm] gravação no lead falhou (colunas visitor_id/trafego_resumo existem?):', (err as Error).message);
+    console.warn('[trafego-crm] gravação no lead falhou:', (err as Error).message);
     return false;
   }
 }

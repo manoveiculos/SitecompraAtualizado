@@ -12,6 +12,7 @@
 
 import { aplicarMapeamento } from './catalogSync';
 import { PIXEL_ID } from './meta';
+import { ALFABETO_REF, TAMANHO_REF } from '../src/lib/trafegoInteligencia';
 
 export const SITE_URL = 'https://manosveiculoscompra.com';
 
@@ -807,6 +808,103 @@ fbq('track', 'PageView');
 </script>`;
 }
 
+/**
+ * Código "ref XXXXX" nos links de WhatsApp das páginas SSR — mesma regra do SPA
+ * (src/lib/refWhatsApp.ts). Script próprio, fora do pixel: funciona mesmo com
+ * Meta/OpenAI desligados. Listener em captura: reescreve o href antes de o
+ * navegador seguir o link e antes dos outros listeners lerem o clique.
+ */
+function refWhatsAppScript(veiculo?: { id: string; nome: string; preco: number }): string {
+  const dadosVeiculo = veiculo
+    ? JSON.stringify({ id: String(veiculo.id), nome: veiculo.nome, preco: Math.round(veiculo.preco || 0) }).replace(
+        /</g,
+        '\\u003c',
+      )
+    : 'null';
+
+  return `<script>
+(function(w,d){
+  var V = ${dadosVeiculo};
+  var ALF = ${JSON.stringify(ALFABETO_REF)}, TAM = ${TAMANHO_REF};
+  var ultimo = null;
+  function cookie(n){
+    try{ var m = d.cookie.match(new RegExp("(?:^|;\\\\s*)"+n+"=([^;]*)")); return m ? decodeURIComponent(m[1]) : null; }catch(e){ return null; }
+  }
+  function codigo(){
+    var a = new Uint8Array(TAM), s = "";
+    try{ w.crypto.getRandomValues(a); }catch(e){ for(var i=0;i<TAM;i++) a[i] = Math.floor(Math.random()*256); }
+    for(var j=0;j<TAM;j++) s += ALF.charAt(a[j] % ALF.length);
+    return s;
+  }
+  function vid(){
+    var x = cookie("manos_vid");
+    if(!x){ try{ x = localStorage.getItem("manos_visitor_id"); }catch(e){} }
+    return x || "";
+  }
+  function sid(){
+    try{
+      var s = sessionStorage.getItem("manos_session_id_v1");
+      if(!s){ s = "s_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,9); sessionStorage.setItem("manos_session_id_v1", s); }
+      return s;
+    }catch(e){ return ""; }
+  }
+  function fbclid(p){
+    var f = p.get("fbclid");
+    if(f) return f;
+    try{ var g = JSON.parse(sessionStorage.getItem("manos_fbclid_v1")||"null"); return g && g.id ? g.id : null; }catch(e){ return null; }
+  }
+  function enviar(cod, veic, destino){
+    try{
+      var p = new URLSearchParams(w.location.search);
+      var corpo = {
+        event_id: "wa_"+cod, visitor_id: vid(), session_id: sid(),
+        acao: "whatsapp_click", codigo_ref: cod, detalhe: "Clicou no WhatsApp (ref "+cod+")",
+        pagina: w.location.pathname,
+        veiculo_id: veic ? veic.id : null, veiculo_nome: veic ? veic.nome : null, valor_veiculo: veic ? veic.preco : null,
+        numero_destino: destino,
+        utm_source: p.get("utm_source"), utm_medium: p.get("utm_medium"), utm_campaign: p.get("utm_campaign"),
+        utm_content: p.get("utm_content"), utm_term: p.get("utm_term"), utm_id: p.get("utm_id"),
+        campaign_id: p.get("campaign_id"), adset_id: p.get("adset_id"), ad_id: p.get("ad_id"),
+        gclid: p.get("gclid"), fbclid: fbclid(p), oppref: p.get("oppref") || cookie("__oppref"),
+        fbc: cookie("_fbc"), fbp: cookie("_fbp"), referrer: d.referrer || null
+      };
+      var json = JSON.stringify(corpo);
+      if(!(navigator.sendBeacon && navigator.sendBeacon("/api/trafego/evento", new Blob([json], {type:"application/json"})))){
+        fetch("/api/trafego/evento", {method:"POST", headers:{"Content-Type":"application/json"}, body: json, keepalive: true}).catch(function(){});
+      }
+    }catch(e){}
+  }
+  function comRef(href, a){
+    var u;
+    try{ u = new URL(href, w.location.href); }catch(e){ return href; }
+    var host = u.hostname.replace(/^www\\./, "");
+    if(host !== "wa.me" && host !== "api.whatsapp.com") return href;
+    var destino = (host === "wa.me" ? u.pathname : (u.searchParams.get("phone") || "")).replace(/\\D/g, "") || null;
+    var el = a && a.closest ? a.closest("[data-vid]") : null;
+    var veic = el ? { id: el.getAttribute("data-vid"), nome: el.getAttribute("data-vname"),
+                      preco: parseFloat(el.getAttribute("data-vprice") || "0") || null } : V;
+    var chave = vid()+"|"+(veic && veic.id ? veic.id : w.location.pathname)+"|"+(destino||"");
+    var agora = Date.now(), cod;
+    if(ultimo && ultimo.chave === chave && agora - ultimo.ts < 5000){ cod = ultimo.cod; }
+    else { cod = codigo(); ultimo = {chave: chave, cod: cod, ts: agora}; enviar(cod, veic, destino); }
+    var texto = (u.searchParams.get("text") || "").replace(/\\s*\\(ref [A-Za-z0-9]{4,6}\\)\\s*$/i, "");
+    u.searchParams.delete("text");
+    var resto = u.searchParams.toString();
+    return u.origin + u.pathname + "?" + (resto ? resto + "&" : "") + "text=" + encodeURIComponent((texto || "Olá!") + " (ref " + cod + ")");
+  }
+  d.addEventListener("click", function(ev){
+    try{
+      var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+      if(!a) return;
+      var h = a.getAttribute("href") || "";
+      if(h.indexOf("wa.me") < 0 && h.indexOf("api.whatsapp.com") < 0) return;
+      a.setAttribute("href", comRef(a.href, a));
+    }catch(e){}
+  }, true);
+})(window, document);
+</script>`;
+}
+
 function layout(opts: {
   title: string;
   description: string;
@@ -858,6 +956,7 @@ function layout(opts: {
 ${head}
 ${metaPixelScript(opts.veiculo)}
 ${medicaoScript(opts.veiculo)}
+${refWhatsAppScript(opts.veiculo)}
 </head>
 <body${opts.afterWrap ? ' class="tem-sticky"' : ''}>
 <header>
