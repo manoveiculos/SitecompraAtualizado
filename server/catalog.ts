@@ -654,6 +654,25 @@ if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname))
 </script>`;
 }
 
+// Etiquetas do Google das páginas SSR: as mesmas do index.html (GTM e Analytics)
+// mais a do Google Ads, para os anúncios que apontam para /estoque serem medidos.
+function etiquetasGoogleScript(): string {
+  return `<script>
+if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
+(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({"gtm.start":new Date().getTime(),event:"gtm.js"});var f=d.getElementsByTagName(s)[0],j=d.createElement(s);j.async=true;j.src="https://www.googletagmanager.com/gtm.js?id="+i;f.parentNode.insertBefore(j,f);})(window,document,"script","dataLayer","GTM-MNL7Z6XR");
+window.dataLayer = window.dataLayer || [];
+window.gtag = function(){ dataLayer.push(arguments); };
+gtag("js", new Date());
+gtag("config", "G-F3SGE82RSK");
+gtag("config", "AW-17987415028");
+var g = document.createElement("script");
+g.async = true;
+g.src = "https://www.googletagmanager.com/gtag/js?id=G-F3SGE82RSK";
+document.head.appendChild(g);
+}
+</script>`;
+}
+
 /**
  * Pixel da Meta nas páginas do catálogo (SSR).
  *
@@ -954,6 +973,7 @@ function layout(opts: {
 <html lang="pt-BR">
 <head>
 ${head}
+${etiquetasGoogleScript()}
 ${metaPixelScript(opts.veiculo)}
 ${medicaoScript(opts.veiculo)}
 ${refWhatsAppScript(opts.veiculo)}
